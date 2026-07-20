@@ -12,6 +12,7 @@ import com.credx.dispatchhub.dto.response.TripResponse;
 import com.credx.dispatchhub.enums.TripStatus;
 import com.credx.dispatchhub.security.CurrentUser;
 import com.credx.dispatchhub.service.ReviewService;
+import com.credx.dispatchhub.service.TripEventPublisher;
 import com.credx.dispatchhub.service.TripService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -21,6 +22,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 @RestController
 @RequestMapping("/api/trips")
@@ -29,6 +31,7 @@ public class TripController {
 
     private final TripService tripService;
     private final ReviewService reviewService;
+    private final TripEventPublisher tripEventPublisher;
     private final CurrentUser currentUser;
 
     @PostMapping
@@ -65,15 +68,25 @@ public class TripController {
     public ResponseEntity<PageResponse<TripResponse>> getDriverTrips(
             @PathVariable Long driverProfileId,
             @PageableDefault(size = 20, sort = "requestedAt") Pageable pageable) {
-        return ResponseEntity.ok(PageResponse.of(tripService.listTripsForDriver(driverProfileId, pageable)));
+        return ResponseEntity.ok(PageResponse.of(
+                tripService.listTripsForDriver(driverProfileId, currentUser.id(), currentUser.role(), pageable)));
     }
 
-    // Any authenticated user (rider, driver, admin) can fetch a trip by id -
-    // used by the admin dashboard's trip detail page as well as the rider's
-    // own trip detail page. Ownership of the trip is not verified here.
     @GetMapping("/{id}")
     public ResponseEntity<TripResponse> getTrip(@PathVariable Long id) {
-        return ResponseEntity.ok(tripService.getTripById(id));
+        return ResponseEntity.ok(tripService.getTripById(id, currentUser.id(), currentUser.role()));
+    }
+
+    /**
+     * Server-sent-events stream of status updates for one trip. The current
+     * snapshot is sent immediately, then one event per state change; the
+     * stream closes when the trip reaches COMPLETED or CANCELLED. Same
+     * access rule as GET /api/trips/{id}.
+     */
+    @GetMapping("/{id}/events")
+    public SseEmitter streamTripEvents(@PathVariable Long id) {
+        TripResponse snapshot = tripService.getTripById(id, currentUser.id(), currentUser.role());
+        return tripEventPublisher.subscribe(id, snapshot);
     }
 
     @PostMapping("/{id}/accept")
@@ -97,18 +110,15 @@ public class TripController {
     @PostMapping("/{id}/complete")
     @PreAuthorize("hasRole('DRIVER')")
     public ResponseEntity<TripResponse> completeTrip(@PathVariable Long id,
-                                                       @RequestBody(required = false) CompleteTripRequest request) {
+                                                       @Valid @RequestBody(required = false) CompleteTripRequest request) {
         return ResponseEntity.ok(tripService.completeTrip(id, currentUser.id(), request));
     }
 
-    // Riders cancel their own trips, drivers can cancel a trip assigned to
-    // them. The service layer checks trip state but not that the calling
-    // rider actually owns this trip.
     @PostMapping("/{id}/cancel")
     @PreAuthorize("hasAnyRole('RIDER', 'DRIVER', 'ADMIN')")
     public ResponseEntity<TripResponse> cancelTrip(@PathVariable Long id,
                                                      @Valid @RequestBody(required = false) CancelTripRequest request) {
-        return ResponseEntity.ok(tripService.cancelTrip(id, currentUser.id(), request));
+        return ResponseEntity.ok(tripService.cancelTrip(id, currentUser.id(), currentUser.role(), request));
     }
 
     @PostMapping("/{id}/review")
